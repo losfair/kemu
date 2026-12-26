@@ -136,6 +136,7 @@ mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PPOLL: u64 = 73;
     pub const READLINKAT: u64 = 78;
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
@@ -223,6 +224,7 @@ mod hx {
     pub const RSEQ: i64 = 334;
     pub const OPENAT: i64 = 257;
     pub const NEWFSTATAT: i64 = 262;
+    pub const PPOLL: i64 = 271;
     pub const READLINKAT: i64 = 267;
     pub const FACCESSAT: i64 = 269;
     pub const FACCESSAT2: i64 = 439;
@@ -304,6 +306,10 @@ pub fn dispatch(cpu: &mut CpuState, trace: bool) -> Option<i32> {
         nr::CLOCK_GETTIME => unsafe { host(hx::CLOCK_GETTIME, a) },
         nr::CLOCK_GETRES => unsafe { host(hx::CLOCK_GETRES, a) },
         nr::CLOCK_NANOSLEEP => unsafe { host(hx::CLOCK_NANOSLEEP, a) },
+        // arm64 has no poll(2). musl and glibc both implement poll() on top of
+        // ppoll, which takes the same five arguments here (fds, nfds, timespec,
+        // sigmask, sigsetsize), so this is a number translation only.
+        nr::PPOLL => unsafe { host(hx::PPOLL, a) },
         nr::GETRANDOM => unsafe { host(hx::GETRANDOM, a) },
         nr::STATX => { let mut a = a; a[1] = rewrite_path(a[1]); unsafe { host(hx::STATX, a) } }
         nr::PRLIMIT64 => unsafe { host(hx::PRLIMIT64, a) },
