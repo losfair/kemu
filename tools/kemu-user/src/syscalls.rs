@@ -136,6 +136,7 @@ mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PPOLL: u64 = 73;
     pub const READLINKAT: u64 = 78;
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
@@ -223,6 +224,7 @@ mod hx {
     pub const RSEQ: i64 = 334;
     pub const OPENAT: i64 = 257;
     pub const NEWFSTATAT: i64 = 262;
+    pub const PPOLL: i64 = 271;
     pub const READLINKAT: i64 = 267;
     pub const FACCESSAT: i64 = 269;
     pub const FACCESSAT2: i64 = 439;
@@ -304,6 +306,10 @@ pub fn dispatch(cpu: &mut CpuState, trace: bool) -> Option<i32> {
         nr::CLOCK_GETTIME => unsafe { host(hx::CLOCK_GETTIME, a) },
         nr::CLOCK_GETRES => unsafe { host(hx::CLOCK_GETRES, a) },
         nr::CLOCK_NANOSLEEP => unsafe { host(hx::CLOCK_NANOSLEEP, a) },
+        // arm64 has no poll(2). musl and glibc both implement poll() on top of
+        // ppoll, which takes the same five arguments here (fds, nfds, timespec,
+        // sigmask, sigsetsize), so this is a number translation only.
+        nr::PPOLL => unsafe { host(hx::PPOLL, a) },
         nr::GETRANDOM => unsafe { host(hx::GETRANDOM, a) },
         nr::STATX => { let mut a = a; a[1] = rewrite_path(a[1]); unsafe { host(hx::STATX, a) } }
         nr::PRLIMIT64 => unsafe { host(hx::PRLIMIT64, a) },
@@ -408,4 +414,56 @@ fn do_uname(dst: u64) -> i64 {
         }
     }
     0
+}
+
+/// Pass a pointer the way a guest would: as a plain integer in a register.
+/// `black_box` keeps the object from being optimised away once the only
+/// remaining use of it is an integer handed to the syscall.
+fn guest_ptr<T>(p: &mut T) -> u64 {
+    std::hint::black_box(p as *mut T) as u64
+}
+
+/// Issue one ppoll with the guest's argument registers, as an arm64 guest
+/// would, and return the value it would read back in x0.
+fn guest_ppoll(cpu: &mut CpuState, fds: u64, nfds: u64, ts: u64, mask: u64, size: u64) -> i64 {
+    cpu.x[8] = 73; // arm64 __NR_ppoll, the number the guest actually issues
+    cpu.x[0] = fds;
+    cpu.x[1] = nfds;
+    cpu.x[2] = ts;
+    cpu.x[3] = mask;
+    cpu.x[4] = size;
+    cpu.x[5] = 0;
+    assert!(dispatch(cpu, false).is_none());
+    cpu.x[0] as i64
+}
+
+#[test]
+fn ppoll_is_forwarded_with_arm64_arguments() {
+    let mut cpu = CpuState::new();
+    let mut pipe = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+
+    // nfds = 0 with a 20 ms timeout: the call must wait and then report no
+    // ready descriptors, rather than failing outright.
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+    let start = std::time::Instant::now();
+    assert_eq!(guest_ppoll(&mut cpu, 0, 0, guest_ptr(&mut ts), 0, 0), 0);
+    assert!(start.elapsed() >= std::time::Duration::from_millis(15));
+
+    // A readable pipe comes back as one ready descriptor with POLLIN in the
+    // guest's pollfd, so the arm64 pollfd layout is what the host sees.
+    assert_eq!(unsafe { libc::write(pipe[1], b"x".as_ptr() as *const libc::c_void, 1) }, 1);
+    let mut pfd = libc::pollfd { fd: pipe[0], events: libc::POLLIN, revents: 0 };
+    let mut zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let fds = guest_ptr(&mut pfd);
+    let tsp = guest_ptr(&mut zero);
+    assert_eq!(guest_ppoll(&mut cpu, fds, 1, tsp, 0, 0), 1);
+    assert_eq!(pfd.revents, libc::POLLIN);
+
+    // The sigmask pair travels as arm64 sends it: an 8-byte kernel sigset is
+    // accepted and any other size is EINVAL, as on an arm64 kernel.
+    let mut set = [0u64; 2];
+    let mask = guest_ptr(&mut set);
+    assert_eq!(guest_ppoll(&mut cpu, fds, 1, tsp, mask, 8), 1);
+    assert_eq!(guest_ppoll(&mut cpu, fds, 1, tsp, mask, 16), -(libc::EINVAL as i64));
 }
